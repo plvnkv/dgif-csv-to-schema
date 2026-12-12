@@ -1,0 +1,17 @@
+[project]
+name = "dgif-csv-to-schema"
+version = "0.1.0"
+description = "Generate GeoPackage and JSON schemas from the DGIF CSV export"
+readme = "README.md"
+authors = [
+    { name = "plvnkv", email = "42316799+plvnkv@users.noreply.github.com" }
+]
+requires-python = ">=3.12"
+dependencies = []
+
+[project.scripts]
+dgif-csv-to-schema = "dgif_csv_to_schema:main"
+
+[build-system]
+requires = ["uv_build>=0.13.14,<0.14.0"]
+build-backend = "uv_build"

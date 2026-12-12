@@ -1,0 +1,262 @@
+from hashlib import sha256
+from io import StringIO
+from itertools import groupby
+from pathlib import Path
+import re
+import sqlite3
+
+from .geopackage import (
+    ASSOCIATION_FIELDS, ASSOCIATION_TABLE, AUDIT_COLUMNS, ID_COLUMN, OWNER_COLUMN,
+    Column, identifier, literal,
+)
+from .model import ModelError
+
+
+PG_TYPES = {"TEXT": "text", "INTEGER": "bigint", "REAL": "double precision", "BOOLEAN": "boolean"}
+QUOTED_IDENTIFIER = re.compile(r'"(?:[^"]|"")*"')
+
+
+def pg_name(name: str) -> str:
+    encoded = name.encode("utf-8")
+    if len(encoded) <= 63:
+        return name
+    return f"{encoded[:46].decode('utf-8', errors='ignore')}_{sha256(encoded).hexdigest()[:16]}"
+
+
+def pg_identifier(name: str) -> str:
+    return identifier(pg_name(name))
+
+
+def table_reference(name: str) -> str:
+    return f"dgif.{pg_identifier(name)}"
+
+
+def domain_reference(name: str, sql_type: str) -> str:
+    return table_reference(f"domain_{sql_type.lower()}_{name}")
+
+
+def sql_value(value: str | None) -> str:
+    return "NULL" if value is None else literal(value)
+
+
+def translate_check(expression: str, renamed_columns: dict[str, str]) -> str:
+    def replace_identifier(token: re.Match[str]) -> str:
+        name = token[0][1:-1].replace('""', '"')
+        return pg_identifier(renamed_columns.get(name, name))
+
+    return QUOTED_IDENTIFIER.sub(replace_identifier, expression)
+
+
+HEADER = """-- DGIF schema for PostgreSQL 19 and PostGIS 3.7.
+BEGIN;
+SET LOCAL client_encoding = 'UTF8';
+SET LOCAL standard_conforming_strings = on;
+CREATE EXTENSION IF NOT EXISTS postgis WITH SCHEMA public;
+CREATE SCHEMA dgif;
+
+-- Resolve PostGIS functions and types even when the extension uses a custom schema.
+SELECT pg_catalog.set_config(
+    'search_path', 'pg_catalog, ' || pg_catalog.quote_ident(n.nspname), true
+)
+FROM pg_catalog.pg_extension AS e
+JOIN pg_catalog.pg_namespace AS n ON n.oid = e.extnamespace
+WHERE e.extname = 'postgis';
+
+CREATE FUNCTION dgif.set_audit_fields() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog AS $audit$
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        NEW."createdAt" := coalesce(NEW."createdAt", statement_timestamp());
+        NEW."createdBy" := coalesce(NEW."createdBy", current_user::text);
+        NEW."updatedAt" := coalesce(NEW."updatedAt", NEW."createdAt");
+        NEW."updatedBy" := coalesce(NEW."updatedBy", NEW."createdBy");
+    ELSE
+        NEW."createdAt" := OLD."createdAt";
+        NEW."createdBy" := OLD."createdBy";
+        NEW."updatedAt" := statement_timestamp();
+        IF NEW."updatedBy" IS NULL OR NEW."updatedBy" IS NOT DISTINCT FROM OLD."updatedBy" THEN
+            NEW."updatedBy" := current_user::text;
+        END IF;
+    END IF;
+    RETURN NEW;
+END;
+$audit$;
+
+CREATE FUNCTION dgif.assign_occurrence_slot() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog AS $slot$
+BEGIN
+    IF TG_OP = 'UPDATE' THEN
+        IF NEW.owner_id IS NOT DISTINCT FROM OLD.owner_id THEN
+            NEW.dgif_occurrence_slot := OLD.dgif_occurrence_slot;
+            RETURN NEW;
+        END IF;
+    END IF;
+    -- The unique constraint also enforces the limit across concurrent transactions.
+    EXECUTE format(
+        'SELECT min(slot) FROM generate_series(1, $1) AS slots(slot) '
+        'WHERE NOT EXISTS (SELECT 1 FROM %I.%I '
+        'WHERE owner_id = $2 AND dgif_occurrence_slot = slot)',
+        TG_TABLE_SCHEMA, TG_TABLE_NAME
+    ) INTO NEW.dgif_occurrence_slot USING TG_ARGV[0]::bigint, NEW.owner_id;
+    IF NEW.dgif_occurrence_slot IS NULL THEN
+        RAISE EXCEPTION 'Maximum % occurrences per owner in %', TG_ARGV[0], TG_TABLE_NAME
+            USING ERRCODE = '23514';
+    END IF;
+    RETURN NEW;
+END;
+$slot$;
+
+CREATE TABLE dgif.dgif_domain_values (
+    domain_name text NOT NULL,
+    value text NOT NULL,
+    label text,
+    description text,
+    PRIMARY KEY (domain_name, value)
+);
+COMMENT ON COLUMN dgif.dgif_domain_values.domain_name IS 'DGIF coded domain identifier.';
+COMMENT ON COLUMN dgif.dgif_domain_values.value IS 'Code or literal stored in the attribute.';
+COMMENT ON COLUMN dgif.dgif_domain_values.label IS 'Short display label for the code.';
+COMMENT ON COLUMN dgif.dgif_domain_values.description IS 'Definition and description from the source dictionary.';
+
+"""
+
+
+class PostgreSQLSchema:
+    def __init__(self) -> None:
+        self.tables = StringIO()
+        self.domain_types: dict[str, set[str]] = {}
+        self.table_names = {"dgif_domain_values"}
+
+    def add_table(
+        self, table: str, summary: str, columns: list[Column], checks: list[str],
+        geometry: tuple[str, str] | None = None, parent: str | None = None,
+        maximum: int | None = None, geometry_metadata: Column | None = None,
+        display_name: str = "",
+    ) -> None:
+        name = pg_name(table)
+        if name in self.table_names:
+            raise ModelError(f"{table}: conflicting PostgreSQL table name {name}")
+        self.table_names.add(name)
+        reference = table_reference(table)
+        definitions = ["fid bigint GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY"]
+        names = ["fid", *(column.name for column in columns), *(col.name for col in AUDIT_COLUMNS)]
+        geometry_names = {}
+        if parent:
+            names.append("owner_id")
+            definitions.append(f"owner_id bigint NOT NULL REFERENCES {table_reference(parent)}"
+                               "(fid) ON DELETE CASCADE")
+        if maximum is not None:
+            names.append("dgif_occurrence_slot")
+            definitions.extend([
+                f"dgif_occurrence_slot bigint NOT NULL CHECK (dgif_occurrence_slot BETWEEN 1 AND {maximum})",
+                "UNIQUE (owner_id, dgif_occurrence_slot)",
+            ])
+        if geometry:
+            geom_name, geom_type = geometry
+            # geometry_columns only recognizes constraints on unquoted column names.
+            physical_geometry = re.sub(r"[^a-z0-9_]", "_", geom_name.lower())
+            if not re.fullmatch(r"[a-z_][a-z0-9_]*", physical_geometry):
+                physical_geometry = "geom_" + physical_geometry
+            names.append(physical_geometry)
+            geometry_names[geom_name] = physical_geometry
+            geom = pg_identifier(physical_geometry)
+            definitions.extend([
+                f"{geom} geometry",
+                f"CONSTRAINT enforce_srid CHECK (ST_SRID({geom}) = 4326)",
+            ])
+            if geom_type != "GEOMETRY":
+                # PostGIS reads GeometryType constraints to populate geometry_columns.
+                definitions.append(
+                    f"CONSTRAINT enforce_geotype CHECK (GeometryType({geom}) = "
+                    f"{literal(geom_type)}::text OR GeometryType({geom}) = "
+                    f"{literal(geom_type + 'M')}::text)"
+                )
+        if len({pg_name(name) for name in names}) != len(names):
+            raise ModelError(f"{table}: conflicting PostgreSQL column names")
+        for column in columns:
+            sql_type = PG_TYPES[column.sql_type]
+            if column.domain:
+                self.domain_types.setdefault(column.domain, set()).add(column.sql_type)
+                sql_type = domain_reference(column.domain, column.sql_type)
+            definitions.append(f"{pg_identifier(column.name)} {sql_type}"
+                               + (" NOT NULL" if column.required else ""))
+        definitions.extend([
+            '"createdAt" timestamptz NOT NULL', '"updatedAt" timestamptz NOT NULL',
+            '"createdBy" text NOT NULL', '"updatedBy" text NOT NULL',
+        ])
+        for check in checks:
+            definitions.append(f"CHECK ({translate_check(check, geometry_names)})")
+        self.tables.write(f"CREATE TABLE {reference} (\n    "
+                          + ",\n    ".join(definitions) + "\n);\n")
+        comment = "\n\n".join(filter(None, (display_name, summary)))
+        self.tables.write(f"COMMENT ON TABLE {reference} IS {literal(comment)};\n")
+        metadata = [ID_COLUMN, *columns, *AUDIT_COLUMNS]
+        if parent:
+            metadata.append(OWNER_COLUMN)
+        if maximum is not None:
+            metadata.append(Column("dgif_occurrence_slot", "INTEGER",
+                                   "Database-assigned slot enforcing the maximum occurrences per owner."))
+        if geometry_metadata:
+            metadata.append(geometry_metadata)
+        for column in metadata:
+            comment = "\n\n".join(filter(None, (column.alias or column.title, column.description)))
+            if comment:
+                field_name = pg_identifier(geometry_names.get(column.name, column.name))
+                self.tables.write(f"COMMENT ON COLUMN {reference}.{field_name}"
+                                  f" IS {literal(comment)};\n")
+        if geometry:
+            self.tables.write(f"CREATE INDEX {pg_identifier(table + '__geom_idx')}"
+                              f" ON {reference} USING gist ({geom});\n")
+        if parent and maximum is None:
+            self.tables.write(f"CREATE INDEX {pg_identifier(table + '__owner_idx')}"
+                              f" ON {reference} (owner_id);\n")
+        if maximum is not None:
+            self.tables.write(f"CREATE TRIGGER dgif_occurrence BEFORE INSERT OR UPDATE ON {reference}"
+                              f" FOR EACH ROW EXECUTE FUNCTION dgif.assign_occurrence_slot('{maximum}');\n")
+        self.tables.write(f"CREATE TRIGGER dgif_audit BEFORE INSERT OR UPDATE ON {reference}"
+                          " FOR EACH ROW EXECUTE FUNCTION dgif.set_audit_fields();\n\n")
+
+    def write(self, db: sqlite3.Connection, target: Path) -> None:
+        with target.open("w", encoding="utf-8", newline="\n") as stream:
+            stream.write(HEADER)
+            constraints = db.execute("""
+                SELECT c.constraint_name, c.constraint_type, c.value, c.description,
+                       c.min, c.min_is_inclusive, c.max, c.max_is_inclusive, d.description
+                FROM gpkg_data_column_constraints c
+                LEFT JOIN dgif_domain_descriptions d
+                  ON c.constraint_name = d.domain_name AND c.value = d.value
+                ORDER BY c.constraint_name, c.value
+            """)
+            for (name, kind), group in groupby(constraints, lambda row: row[:2]):
+                rows = list(group)
+                if kind == "enum":
+                    values = ", ".join(literal(row[2]) for row in rows)
+                    stream.write(f"CREATE DOMAIN {domain_reference(name, 'TEXT')} AS text"
+                                 f' COLLATE "C" CHECK (VALUE IN ({values}));\n')
+                    entries = ",\n    ".join(
+                        f"({literal(name)}, {literal(row[2])}, {sql_value(row[3])}, {sql_value(row[8])})"
+                        for row in rows
+                    )
+                    stream.write("INSERT INTO dgif.dgif_domain_values"
+                                 " (domain_name, value, label, description)"
+                                 f" VALUES\n    {entries};\n")
+                else:
+                    _, _, _, description, low, low_inc, high, high_inc, _ = rows[0]
+                    for sql_type in sorted(self.domain_types[name]):
+                        domain = domain_reference(name, sql_type)
+                        lower, upper = (">=" if low_inc else ">"), ("<=" if high_inc else "<")
+                        stream.write(f"CREATE DOMAIN {domain} AS {PG_TYPES[sql_type]} "
+                                     f"CHECK (VALUE {lower} {low} AND VALUE {upper} {high});\n"
+                                     f"COMMENT ON DOMAIN {domain} IS {literal(description)};\n")
+            stream.write("\n")
+            stream.write(self.tables.getvalue())
+            if ASSOCIATION_TABLE in self.table_names:
+                fields = ", ".join(identifier(field) for field in ASSOCIATION_FIELDS)
+                associations = db.execute(
+                    f"SELECT {fields} FROM {identifier(ASSOCIATION_TABLE)} ORDER BY fid"
+                )
+                for row in associations:
+                    values = ", ".join(sql_value(value) for value in row)
+                    stream.write(f"INSERT INTO {table_reference(ASSOCIATION_TABLE)} ({fields})"
+                                 f" VALUES ({values});\n")
+            stream.write("COMMIT;\n")
